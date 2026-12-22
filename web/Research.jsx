@@ -1,6 +1,8 @@
 import React, {useEffect, useState, useRef} from "react";
 import Markdown from "react-markdown";
 import gfm from "remark-gfm";
+import Compare, {useComparison} from "./Compare.jsx";
+import {catalogue, MAX_COMPARE} from "./literature.mjs";
 import {ArrowUp, ArrowUpRight, ArrowLeft, ArrowRight, History, UserRoundSearch, ChartNoAxesCombined, Newspaper, SlidersHorizontal, ChevronRight, Plus, Copy, Bookmark, LoaderCircle, Download, ScanSearch, RadioTower, Network, BookOpen, CirclePause, RefreshCw, Files, X} from "lucide-react";
 
 const modes = {auto:"自动调度",trend:"趋势分析",profile:"研究画像",digest:"论文日报",paper:"论文精读"};
@@ -47,6 +49,8 @@ function Options({config,save,close,Modal}) {
 function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
   const {markdown="",ranking=[],cards=[],topics=[]}=run.result||{};
   const papers=run.papers||[];
+  const entries=React.useMemo(()=>catalogue(papers,cards),[papers,cards]);
+  const selection=useComparison(run.id,entries);
   const [checked,check]=useState([]),[reviewNote,review]=useState("");
   async function confirmBatch(){
     const evidence=prompt("确认已核对选中论文的署名？请填写依据或官方主页链接。这些论文将用于 "+run.plan.entity+" 的画像。");
@@ -76,10 +80,10 @@ function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
   }
   return <>
     <div className="pp-tabs">
-      {[["report","研究报告"],["cards","解读",cards.length],["ranks","评分",ranking.length],["papers","论文",papers.length]].map(([k,t,count])=>
+      {[["report","研究报告"],["cards","解读",cards.length],["compare","对照",selection.records.length],["ranks","评分",ranking.length],["papers","论文",papers.length]].map(([k,t,count])=>
         <button key={k} className={tab===k?"active":""} onClick={()=>{go(k);search("");filter("");more(20)}}>{t} {count}</button>)}
     </div>
-    {tab==="report" ? <>
+    {tab==="compare" ? <Compare selection={selection} show={show} browse={()=>go("cards")}/> : tab==="report" ? <>
       <div className="pp-prose">
         <Markdown skipHtml remarkPlugins={[gfm]} components={{a:({href,children})=>{
           if (!/^https?:\/\//i.test(href||"")) return <span>{children}</span>;
@@ -97,6 +101,8 @@ function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
         <input placeholder="筛选标题、作者或编号" value={q} aria-label="搜索结果" onChange={e=>{search(e.target.value);more(20)}}/>
         {tab==="papers"&&<Select label="核验范围" options={{"":"全部论文",current:"本期",baseline:"对照期",pending:"待核实"}} value={scope} onChange={s=>{filter(s);more(20)}}/>}
       </div>
+      {!!entries.size&&<div className="pp-flex"><button className="subtle" onClick={()=>go("compare")}>查看对照 · {selection.records.length}/{MAX_COMPARE}</button>
+        <small>{selection.temporary?"当前选择无法持久保存":selection.records.length>=MAX_COMPARE?"已选满，可取消后更换":"勾选对照，比较方法与原文，导出 RIS"}</small></div>}
       {tab==="ranks"&&<p className="hint">总分 100，点击查看各维度与理由。AI 复评与本地初筛分组排序，两组分数不直接比较。</p>}
       {tab==="papers"&&!!run.stats.pending&&<div className="pp-flex"><button disabled={!checked.length} onClick={confirmBatch} className="subtle">核实所选归属 · {checked.length}</button><small>{reviewNote||"请先逐篇核对原文署名"}</small></div>}
       {list.slice(0,n).map((p,i)=><div key={p.id+i} style={{display:"flex",alignItems:"center",gap:8}}>
@@ -112,7 +118,7 @@ function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
           {(p.summary||p.reason)&&<p>{p.summary||p.reason}</p>}
         </div>
         <ChevronRight size={17}/>
-      </button></div>)}
+      </button>{selection.pick(p.id)}</div>)}
       {!list.length && <div className="empty">暂无符合条件的结果</div>}
       {list.length>n&&<button className="plain" onClick={()=>more(n+30)}>再看 {Math.min(list.length-n,30)} 篇</button>}
     </div>}
@@ -143,6 +149,7 @@ function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
         {paper.abstract&&<><h4>原始摘要</h4><p className="abstract">{paper.abstract}</p></>}
         {refs&&<p className="hint">{refs} <button onClick={signals}>查看信号源 →</button></p>}
         <footer className="multi">
+          {selection.pick(paper.id)}
           <button className="subtle" onClick={()=>toggle(paper)}><Bookmark size={15} fill={saved.includes(paper.id)?"currentColor":"none"}/>{saved.includes(paper.id)?"已收藏":"收藏"}</button>
           <button className="subtle" onClick={references} disabled={refs.startsWith("正在")}><Network size={15}/>发现引用作者</button>
           <button className="subtle" onClick={()=>{show(null);ask("精读 arXiv "+paper.id+" 的方法、实验和局限。","paper")}}>继续精读</button>

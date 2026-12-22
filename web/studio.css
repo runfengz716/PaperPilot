@@ -69,6 +69,24 @@ dialog .pp-history{padding:18px}
 .pp-tabs{display:flex;gap:22px;border-bottom:1px solid #e2ebe3;margin:10px 0 20px;overflow:auto;scrollbar-width:thin}
 .pp-tabs button{color:#65766e;padding:12px 0 11px;white-space:nowrap;border-bottom:2px solid transparent;font-weight:530}
 .pp-tabs button.active{color:#165c42;border-color:#218257;font-weight:650}
+.pp-pick{flex:none;min-width:64px;border:1px solid #c7dbd0;border-radius:9px;color:#226445;font-size:13px;padding:10px 6px}
+.pp-pick[aria-pressed=true]{background:#dbf1df;border-color:#89b59b}
+.pp-pick:disabled{opacity:.45}
+.pp-paper>div{min-width:0;overflow-wrap:anywhere}
+.pp-matrix{overflow:auto;border:1px solid #dae7df;border-radius:12px;max-height:70vh}
+.pp-matrix table{width:100%;border-spacing:0;font-size:14px;line-height:1.7;text-align:left}
+.pp-matrix :is(td,th){vertical-align:top;padding:14px;border-bottom:1px solid #e3eae7;overflow-wrap:anywhere}
+.pp-matrix :is(td,th):not(:first-child){min-width:clamp(210px,30vw,305px);border-left:1px solid #e3eae7}
+.pp-matrix tr th:first-child{width:100px;min-width:84px;position:sticky;left:0;background:#f1f6f1;color:#365645}
+.pp-matrix thead th{background:#f7faf8;position:sticky;top:0;z-index:1}
+.pp-matrix thead tr th:first-child{z-index:2}
+@media(max-height:650px){.pp-matrix thead th:not(:first-child){position:static}.pp-matrix thead tr th:first-child{top:auto}}
+.pp-matrix small{display:block;margin:7px 0}
+.pp-matrix td span,.pp-remove{font-size:13px;color:#63766d}
+.pp-titlelink,.pp-matrix a{text-align:left;color:#16634a;text-decoration:underline;text-underline-offset:3px}
+.pp-titlelink{max-height:6.8em;overflow:auto;line-height:1.7}
+.pp-remove{padding:5px 0}
+@media(max-width:600px){.pp-matrix :is(td,th){padding:9px;font-size:13px}.pp-matrix tr th:first-child{min-width:64px}.pp-tabs button{font-size:12px}}
 .pp-prose{line-height:1.94;font-size:15px;color:#2f463a}
 .pp-prose h1,.pp-prose h2,.pp-prose h3,.pp-prose h4{margin:1.5em 0 .55em;color:#173d2b;line-height:1.5}
 .pp-prose h1{font-size:23px;margin-top:1em}

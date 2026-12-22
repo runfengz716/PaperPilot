@@ -63,6 +63,33 @@ def ask(role, prompt, payload):
     }
 
 
+def test_editor_keeps_numbers_local_to_one_quote(tmp_path):
+    papers = sample(2)
+    a, b = [p["id"] for p in papers]
+    papers[0]["abstract"] = "Training split 80%. Accuracy reached 92% on the test set."
+
+    def adversarial(role, prompt, payload):
+        if role == "研究编辑":
+            return {
+                "sections": [
+                    {"heading": "混用", "text": "另一项工作达到 92%", "ids": [a, b]},
+                    {"heading": "误用", "text": "准确率 80%", "ids": [a]},
+                    {"heading": "2026", "text": "从日期借用数字", "ids": [a]},
+                    {"heading": "保留", "text": "测试集准确率 92%", "ids": [a, a]},
+                ]
+            }
+        out = ask(role, prompt, payload)
+        if role == "论文分析":
+            next(row for row in out["items"] if row["id"] == a)["quote"] = (
+                "Accuracy reached 92% on the test set."
+            )
+        return out
+
+    report = aa.analyze({"mode": "trend"}, papers, adversarial, print, tmp_path)["markdown"]
+    assert "测试集准确率 92%" in report
+    assert not any(t in report for t in ("另一项工作达到", "准确率 80%", "从日期借用数字"))
+
+
 def test_digest_ranking_cache_and_boundary(tmp_path):
     plan = {"mode": "digest", "topic": "智能体记忆", "budget": 12, "end": "2026-12-11"}
     papers = sample(17)
