@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 from .collection import config_for, report, start_collection
 from .engine import approve, diagnose, proposal_for, reject, reverify, rollback
 from .qa import GroundedQA
+from .retrieval import PID
 from .storage import ROOT, RUNS, load_run, new_id, write_json
 from .workbench import Workbench, export
 
@@ -114,6 +115,8 @@ def papers(folder, s):
 def legacy_library():
     unique = {}
     for row in history():
+        if row["kind"] not in ("ok", "legacy", "fallback"):
+            continue
         for p in papers(*task(row["id"])):
             p["url"] = "https://arxiv.org/abs/" + p["id"]
             p["updated"] = ""
@@ -208,7 +211,7 @@ def command(action, data):
             pid = data.get("id", "")
             if (
                 not isinstance(pid, str)
-                or not re.fullmatch(PAPER, pid)
+                or not re.fullmatch(PID, pid)
                 or type(data.get("saved")) is not bool
             ):
                 raise ValueError("无效论文编号")
@@ -308,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(studio().monitor(payload))
             return self.send(command(path[5:], payload))
         if path == "/api/health":
-            return self.send({"service": "paper-triage-react", "studio": 1})
+            return self.send({"service": "paper-triage-react", "studio": 1, "researchTelemetry": True})
         if path == "/api/knowledge":
             return self.send(studio().knowledge.refresh())
         if path == "/api/research":

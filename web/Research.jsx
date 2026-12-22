@@ -28,8 +28,8 @@ function Options({config,save,close,Modal}) {
         <label>研究对象<input value={v.entity} onChange={e=>patch({entity:e.target.value})} maxLength={200} placeholder="从问题识别"/></label>
         <label>对象类型<Select label="对象类型" value={v.kind} options={{"":"自动识别",...kinds}} onChange={kind=>patch({kind})}/></label>
         {[
-          ["days","最近天数",0,undefined,"自动 · 0 为不限"],
-          ["limit","每个时段检索上限",0,undefined],
+          ["days","最近天数",0,36500,"自动 · 0 为不限"],
+          ["limit","每个时段检索上限",0,100000],
           ["budget","AI 分析上限（篇）",1,100],
         ].map(([k,t,min,max,tip])=><label key={k}>{t}
           <input type="number" min={min} max={max} value={v[k]} required={!tip} placeholder={tip} onChange={e=>patch({[k]:e.target.value===""?"":Number(e.target.value)})}/>
@@ -154,6 +154,34 @@ function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
 }
 
 
+const duration = ms => ms < 1000 ? ms+" 毫秒" : (ms / 1000).toFixed(1)+" 秒";
+function RunReview({run}) {
+  const stats=run.stats||{}, calls=stats.modelCalls||[], quality=stats.quality||{};
+  if(!stats.stages?.length || run.status==="running")return null;
+  const local=run.status==="completed" && stats.current>0 && !quality.current?.verified;
+  const noMatch=run.status==="completed" && stats.current===0 && !stats.pending;
+  const gap=run.mode==="trend" && run.plan?.baseline_start && !quality.baseline?.verified;
+  return <section className="pp-review" aria-label="任务复盘">
+    {noMatch?<p>未找到当期论文。请放宽时间或来源范围，再重新检索。</p>:
+      local?<p>{run.ai?"本次没有通过评审的当期解读":"本次使用本地规则"}，结果仅供初筛。请查看摘要后再做判断。</p>:
+      gap&&run.status==="completed"?<p>缺少通过评审的对照期论文，暂不能推断发展趋势。</p>:null}
+    {Object.entries(quality).map(([k,c])=><div key={k} className="pp-audit-line">
+      <b>{k==="current"?"当期":"对照期"}</b>
+      <span>可读 {c.total}</span><span>计划选读 {c.planned}</span><span>通过评审 {c.verified}</span>
+      <span>读取正文 {c.pdfRead}</span><span>引用正文 {c.pdfCited}</span>
+      {run.mode==="digest"&&k==="current"&&<span>{local?"初筛":"入选"} {stats.selected}</span>}
+    </div>)}
+    <details>
+      <summary>任务耗时 {duration(stats.durationMs)} · 模型调用 {calls.length} 次 · 查看明细</summary>
+      <div className="pp-audit-line">{stats.stages.map(s=><span key={s.name}>{s.name} {duration(s.ms)}</span>)}</div>
+      {calls.map((c,i)=><div className="pp-audit-line" key={i}>
+        <b>{c.role}</b><span>{c.status}</span><span>{duration(c.ms)}</span><span>{c.tokens} tokens</span>
+      </div>)}
+      <small>调用耗时已包含在各阶段内。次数按应用请求计，模型返回后仍需校验。用量以接口回传为准。</small>
+    </details>
+  </section>
+}
+
 export default function Research(props){
   const {visible,api,token,Modal,notify,Landscape,stamp,draft,clearDraft,signals}=props;
   const [index,setIndex]=useState({runs:[]}),[id,select]=useState(""),[run,setRun]=useState(null),[question,type]=useState(""),[v,set]=useState(defaults),[modal,dialog]=useState(""),[busy,working]=useState(false),[error,warn]=useState(""),[offline,disconnect]=useState(""),[filter,search]=useState(""),[rev,reload]=useState(0);
@@ -171,7 +199,7 @@ export default function Research(props){
     else if(!visible&&location.hash.startsWith("#research/"))window.history.replaceState(null,"",location.pathname);
   },[visible,id]);
   const current=id&&run?.id===id?run:null;
-  const config={...v,ai:v.ai??(index.configured!==false)};
+  const config={...v,ai:v.ai??(index.configured===true)};
   const patch=x=>set(s=>({...s,...x}));
   const trigger=(text,opts={})=>{type(text);patch(opts);requestAnimationFrame(()=>input.current?.focus())};
   const open=next=>{select(next);if(!next)window.history.replaceState(null,"",location.pathname);type("");dialog("");set(s=>({...defaults,ai:s.ai}));warn("");window.scrollTo(0,0)};
@@ -286,11 +314,12 @@ export default function Research(props){
             <small>{stamp(current.started,true)}</small>
             <button className="plain" onClick={async()=>{try{await navigator.clipboard.writeText(location.href);notify("已复制，仅限本机访问")}catch{notify("可直接复制浏览器地址")}}}>复制本机链接</button>
             {running?<button className="subtle" disabled={busy} onClick={()=>send({id},"/cancel")}><CirclePause size={14}/>停止</button>:
-              current.status!=="clarify"&&<button className="subtle" disabled={busy||!!index.active} onClick={()=>send({id},"/retry")}><RefreshCw size={14}/>重试</button>}
+              current.status!=="clarify"&&<button className="subtle" disabled={busy||!!index.active} onClick={()=>send({id,ai:config.ai&&current.ai===true},"/retry")}><RefreshCw size={14}/>{config.ai&&current.ai===true?"重试（含 AI）":"本地分析重试"}</button>}
           </div>
           <p className="pp-sub">{[modes[plan.mode],plan.entity,plan.topic,sources[plan.source],plan.days===0?"所有年份":plan.days?"最近 "+plan.days+" 天":"",plan.depth==="full"?"优先全文":""].filter(Boolean).join(" · ")}</p>
           {current.metrics?.length>0&&<p className="pp-sub">扫描 / 命中　{current.metrics.slice(0,4).map(x=>x.source+" "+x.scanned+"/"+x.total).join(" · ")}</p>}
-          <div className="pp-flex pp-count">{[["current","本期"],["baseline","对照期"],["pending","待核实"],["analyzed","已分析"],["tokens","Tokens"]].map(([k,t])=>stats[k]!=null&&<span key={k}>{t} <b>{stats[k]}</b></span>)}</div>
+          <div className="pp-flex pp-count">{[["current","本期"],["baseline","对照期"],["pending","待核实"],["analyzed","两期合计通过评审"],["tokens","Tokens"]].map(([k,t])=>stats[k]!=null&&<span key={k}>{t} <b>{stats[k]}</b></span>)}</div>
+          <RunReview run={current}/>
           {!!progress.length&&<details className="pp-log">
             <summary>{running?<><LoaderCircle className="spin" size={15}/> {progress.at(-1)}</>:"查看执行过程 · "+progress.length+" 条记录"}</summary>
             {progress.map((m,i)=><p key={i}>{m}</p>)}
@@ -300,11 +329,12 @@ export default function Research(props){
           {!!current.warnings?.length&&<details className="pp-log" open={current.status==="failed"}><summary>检索范围与核验说明 · {current.warnings.length} 项</summary>{current.warnings.map((w,i)=><p key={i}>{w}</p>)}</details>}
           {current.status==="clarify"&&<div className="pp-clarify">
             <h4>请选择研究对象</h4>
-            {choices.map(x=><button key={x.id} disabled={busy} onClick={()=>send({parent:id,question:"选择 "+x.name,choice:x.id})}><b>{x.name} · {kinds[x.kind]}</b><p>{x.description}</p></button>)}
+            {choices.map(x=><button key={x.id} disabled={busy} onClick={()=>send({parent:id,question:"选择 "+x.name,choice:x.id,ai:config.ai&&current.ai===true})}><b>{x.name} · {kinds[x.kind]}</b><p>{x.description}</p></button>)}
           </div>}
           {!running&&(current.result?.markdown||current.papers?.length>0)&&<Answer {...props} key={id} run={current} ask={(t,m="auto")=>trigger(t,{source:"previous",mode:m,...(m==="paper"?{depth:"full",budget:1}:{})})}/>}
         </section>
         {!running&&composer}
+        {!running&&<p className="pp-note">{config.ai?"追问会发送问题、上轮报告摘录和论文材料，可能产生模型费用。":"已关闭模型调用。自动检索仍会联网。"}</p>}
       </>}
       {error&&<p role="alert" className="advice">{error}</p>}
     </div>

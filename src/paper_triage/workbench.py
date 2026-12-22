@@ -75,6 +75,8 @@ class Workbench:
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.active = None
+        self.finishing = False
+        self.unsaved = None
         self.network = Network(root / "network.db")
         with self.db() as c:
             c.executescript("""
@@ -99,7 +101,14 @@ class Workbench:
         finally:
             c.close()
 
+    def _flush(self):
+        with self.lock:
+            if self.unsaved is not None:
+                self.save(self.unsaved)
+                self.unsaved = None
+
     def listing(self):
+        self._flush()
         with self.db() as c:
             rows = [json.loads(v) for (v,) in c.execute("select info from runs order by started desc")]
         return dict(
@@ -111,6 +120,7 @@ class Workbench:
         )
 
     def get(self, rid, body=False):
+        self._flush()
         with self.db() as c:
             row = c.execute("SELECT info,body FROM runs WHERE id=?", (rid,)).fetchone()
         if not row:
@@ -119,7 +129,18 @@ class Workbench:
             return json.loads(row[1])
         state = json.loads(row[0])
         if state["status"] == "completed":
-            state.update(json.loads((self.root / rid / "report.json").read_text(encoding="utf-8")))
+            try:
+                payload = json.loads((self.root / rid / "report.json").read_text(encoding="utf-8"))
+                if (
+                    not isinstance(payload, dict)
+                    or not isinstance(payload.get("result"), dict)
+                    or not isinstance(payload.get("papers"), list)
+                ):
+                    raise ValueError("invalid report")
+                state.update(result=payload["result"], papers=payload["papers"])
+            except (OSError, ValueError):
+                state.update(status="failed", error="历史报告缺失或损坏，请重试生成新报告。原有记录将保留。")
+                self.save(state)
         return state
 
     def save(self, state):
@@ -271,8 +292,9 @@ class Workbench:
 
     def command(self, op, body):
         with self.lock:
+            self._flush()
             if op == "cancel":
-                if not self.active or body.get("id") != self.active:
+                if not self.active or body.get("id") != self.active or self.finishing:
                     raise ValueError("任务已结束")
                 self.stop.set()
                 return {"id": self.active}
@@ -280,8 +302,15 @@ class Workbench:
                 raise ValueError("当前正在研究，请稍后重试或停止当前任务")
             old = None
             if op == "retry":
+                allow_model = body.get("ai")
+                if "ai" in body and type(allow_model) is not bool:
+                    raise ValueError("请明确选择是否启用 AI 分析")
                 old = self.get(body["id"])
                 body = self.get(old["id"], True)
+                if old.get("status") == "running":
+                    raise ValueError("任务仍在运行。")
+                if old.get("ai") is False or allow_model is False:
+                    body["ai"] = False
             if body.get("parent"):
                 parent = self.get(body["parent"])
                 if body.get("choice") and not any(
@@ -291,6 +320,8 @@ class Workbench:
             elif body.get("choice"):
                 raise ValueError("请先选择上轮查询")
             validate(body)
+            if body.get("source") == "previous" and parent.get("status") != "completed":
+                raise ValueError("上轮研究没有完整结果，请先重试或改用本地论文库。")
             rid = new_id()
             state = dict(
                 id=rid,
@@ -314,11 +345,29 @@ class Workbench:
                     (rid, state["started"], encoded(body), encoded(state)),
                 )
             self.active = rid
+            self.finishing = False
             self.stop.clear()
-            threading.Thread(target=self.execute, args=(state, body), daemon=True).start()
+            try:
+                threading.Thread(target=self.execute, args=(state, body), daemon=True).start()
+            except (RuntimeError, OSError):
+                self.active = None
+                state.update(status="failed", finished=time.time(), error="任务线程启动失败，请稍后重试。")
+                self.save(state)
+                raise RuntimeError(state["error"]) from None
             return {"id": rid}
 
     def execute(self, s, body):
+        start_clock = time.monotonic()
+        stages = s["stats"]["stages"] = []
+
+        def stage(name):
+            elapsed = round(1000 * (time.monotonic() - start_clock))
+            if stages:
+                stages[-1]["ms"] = elapsed - stages[-1]["startMs"]
+            if name:
+                stages.append({"name": name, "startMs": elapsed})
+            s["stats"]["durationMs"] = elapsed
+
         def progress(text):
             if self.stop.is_set():
                 raise InterruptedError()
@@ -330,6 +379,7 @@ class Workbench:
                 s["warnings"].append(text)
 
         try:
+            stage("任务规划")
             progress("调度 Agent · 解析问题和上下文")
             parent = self.get(s["parent"]) if s.get("parent") else {}
             ask = None
@@ -348,6 +398,7 @@ class Workbench:
             if not plan:
                 plan = plan_request(body, parent, ask, warn)
             s.update(plan=plan, mode=plan["mode"])
+            stage("检索与核验")
             entity = plan["entity"]
             if entity:
                 prior = parent.get("plan", {})
@@ -436,10 +487,14 @@ class Workbench:
                     s["discovery"] = self.add(papers)
                 except (ValueError, sqlite3.Error, RuntimeError) as e:
                     warn(f"信号源更新未完成（{type(e).__name__}），可在信号源中心重新扫描。")
+            stage("选读与评审")
             result = analyze(
                 plan, [p for p in papers if p["window"] != "pending"], ask, progress, self.root / "cards"
             )
+            stage("整理与保存")
             s["stats"]["analyzed"] = sum(c["ai"] for c in result["cards"])
+            s["stats"]["selected"] = sum(bool(r["selected"]) for r in result["ranking"])
+            s["stats"]["quality"] = result.get("coverage", {})
             if s["stats"]["analyzed"]:
                 reviewed = {r["id"] for r in result["ranking"] if r.get("ai")}
                 try:
@@ -460,9 +515,14 @@ class Workbench:
                 )
             for m in result.get("warnings", []):
                 warn(m)
-            progress("已保存本地报告和证据清单")
+            progress("正在保存本地报告和证据清单")
             write_json(self.root / s["id"] / "report.json", dict(result=result, papers=papers))
-            s["status"] = "completed"
+            with self.lock:
+                if self.stop.is_set():
+                    raise InterruptedError()
+                self.finishing = True
+                s["progress"].append("已保存本地报告和证据清单")
+                s["status"] = "completed"
         except InterruptedError:
             s.update(status="cancelled", error="已停止，已完成的查询页和阅读卡片保留在本地。")
         except Exception as exc:
@@ -474,15 +534,23 @@ class Workbench:
             )
             import traceback
 
-            write_json(
-                self.root / s["id"] / "failure.json",
-                {"type": type(exc).__name__, "frames": traceback.format_tb(exc.__traceback__)},
-            )
+            try:
+                write_json(
+                    self.root / s["id"] / "failure.json",
+                    {"type": type(exc).__name__, "frames": traceback.format_tb(exc.__traceback__)},
+                )
+            except OSError:
+                warn("本机无法写入诊断日志，请检查磁盘空间与目录权限。")
         finally:
             with self.lock:
+                stage(None)
                 s["finished"] = time.time()
-                self.save(s)
                 self.active = None
+                try:
+                    self.save(s)
+                except (sqlite3.Error, OSError):
+                    # Retry the terminal write on read or before accepting another task.
+                    self.unsaved = s
 
     def monitor(self, body=None):
         with self.lock, self.db() as c:

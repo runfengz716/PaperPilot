@@ -147,6 +147,19 @@ def _segments(raw):
         start = end - 140
 
 
+def identifiers(query):
+    """Map a requested arXiv identifier to its acceptable revisions (empty means latest)."""
+    requested = {}
+    for pid, rev in re.findall(r"(?<![a-z0-9])(" + PID + r")(v\d+)?(?![a-z0-9])", query, re.IGNORECASE):
+        requested.setdefault(pid.casefold(), set()).add(rev.casefold())
+    return requested
+
+
+def has_new_topic(question):
+    """Only generic follow-ups like '研究局限是什么' may fall back to the selected papers."""
+    return bool(identifiers(question) or set(_tokens(question)).intersection(_TERMS))
+
+
 def _pages(cache, p):
     # Use the same version-sensitive key as analysis_agents._pdf, never another
     # version, a cached generated summary, or a freshly downloaded document.
@@ -166,34 +179,48 @@ def _pages(cache, p):
     ]
 
 
-def _snapshot(papers):
+def canonical_papers(papers):
+    """Resolve each revision once, retaining the same source row for the paper details pane."""
     latest = {}
     for row in papers:
+        if not isinstance(row, dict):
+            continue
         raw = str(row.get("id") or "").strip()
         pid = re.sub(r"v\d{1,4}$", "", raw)
         title = str(row.get("title") or "").strip()
-        if not pid or not title:
+        if not re.fullmatch(PID, pid) or not title:
             continue
         ver = str(row.get("version") or "")
-        if re.fullmatch(re.escape(pid) + r"v\d{1,4}", ver):
+        if ver.startswith(pid) and re.fullmatch(r"v\d{1,4}", ver[len(pid) :]):
             raw = ver
         version_number = int(raw[len(pid) + 1 :] or 0)
+        rank = (version_number, str(row.get("updated") or ""), len(str(row.get("abstract") or "")))
+        if pid not in latest or rank > latest[pid][0]:
+            if pid != row.get("id"):
+                row = dict(row, id=pid, version=raw, url="https://arxiv.org/abs/" + raw)
+            latest[pid] = (rank, row)
+    return {pid: row for pid, (_, row) in latest.items()}
+
+
+def _snapshot(papers):
+    result = {}
+    for pid, row in papers.items():
+        ver = str(row.get("version") or "")
+        raw = ver if ver.startswith(pid) and re.fullmatch(r"v\d{1,4}", ver[len(pid) :]) else pid
         authors = row.get("authors") or []
         p = {
             "id": pid,
-            "title": title,
+            "title": str(row["title"]).strip(),
             "url": "https://arxiv.org/abs/" + raw,
-            "authors": [authors] if isinstance(authors, str) else authors,
-            "published": row.get("published") or "",
+            "authors": authors if isinstance(authors, list) else [str(authors)],
+            "published": str(row.get("published") or ""),
             "version": row.get("version"),
             "updated": row.get("updated"),
             "abstract": str(row.get("abstract") or ""),
-            "arxiv_date": row.get("arxiv_date"),
+            "arxiv_date": str(row["arxiv_date"]) if row.get("arxiv_date") else None,
         }
-        rank = (version_number, str(p["updated"] or ""), len(p["abstract"]))
-        if pid not in latest or rank > latest[pid][0]:
-            latest[pid] = (rank, p)
-    return {pid: p for pid, (_, p) in latest.items()}
+        result[pid] = p
+    return result
 
 
 class Knowledge:
@@ -236,6 +263,9 @@ class Knowledge:
 
     def sync(self, papers: list[dict]):
         """Atomically mirror a complete Workbench.library() snapshot."""
+        return self.sync_canonical(canonical_papers(papers))
+
+    def sync_canonical(self, papers):
         snapshot = _snapshot(papers)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -249,7 +279,7 @@ class Knowledge:
             for pid in [*removed, *snapshot]:
                 p = snapshot.get(pid)
                 if p:
-                    pages = _pages(cache, p)
+                    pages = _pages(cache, p) if cache else []
                     signature = digest(
                         json.dumps([_INDEX_VERSION, p, pages], sort_keys=True, ensure_ascii=False)
                     )
@@ -304,7 +334,7 @@ class Knowledge:
         if limit <= 0 or (saved is not None and not saved):
             return []
         query = unicodedata.normalize("NFKC", str(query or ""))[:1024]
-        ids = re.findall(r"(?<![a-z0-9])(" + PID + r")(?:v\d+)?(?![a-z0-9])", query, re.IGNORECASE)
+        ids = identifiers(query)
         terms = list(dict.fromkeys(_tokens(query)))[:32]
         # A general qualifier such as "evaluation" by itself cannot establish
         # relevance to "RAG evaluation". Allow several alternative subject areas.
@@ -338,19 +368,28 @@ class Knowledge:
         if saved is not None:
             where.append("d.pid IN (SELECT value FROM json_each(?))")
             params.append(json.dumps(list(saved)))
+        # A virtual table scan to look up exact IDs otherwise touches every full-text row.
+        join = (
+            "documents d CROSS JOIN passages ON passages.rowid BETWEEN d.first_row AND d.last_row"
+            if ids
+            else "passages JOIN documents d ON d.pid=passages.pid"
+        )
         sql = f"""SELECT d.pid,metadata,source,page,raw,body,title,authors,{rank},day
-            FROM passages JOIN documents d ON d.pid=passages.pid
+            FROM {join}
             WHERE {" AND ".join(where)} ORDER BY passages.rowid"""
         best = {}
         with closing(self._connect()) as db:
             for pid, meta, source, page, raw, body, title, authors, bm, day in db.execute(sql, params):
-                words = set((body + " " + title + " " + authors).split())
+                if ids and pid in best:
+                    continue
+                body_words = set() if ids else set(body.split())
+                words = body_words.union(title.split(), authors.split())
                 matched = [pid] if ids else [t for t in terms if t in words]
                 if not matched or (not ids and subjects and subjects.isdisjoint(matched)):
                     continue
                 if not ids and not required.issubset(words):
                     continue
-                body_matches = len(set(matched).intersection(body.split()))
+                body_matches = not ids and not body_words.isdisjoint(matched)
                 if (
                     kind == "pdf"
                     and not ids
@@ -367,6 +406,11 @@ class Knowledge:
                 if pid in best and best[pid][0] >= score:
                     continue
                 paper = json.loads(meta)
+                if ids:
+                    versions = ids[pid.casefold()]
+                    revision = paper["url"].removeprefix("https://arxiv.org/abs/")[len(pid) :]
+                    if "" not in versions and revision not in versions:
+                        continue
                 best[pid] = (
                     score,
                     day,

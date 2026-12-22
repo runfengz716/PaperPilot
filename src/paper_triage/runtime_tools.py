@@ -64,7 +64,9 @@ def build_registry(folder: Path, state, verifier=verify):
         return "\n".join(hits)[:6000] or "无匹配"
 
     def test(_):
+        before = digest(resolve("collector.py").read_text(encoding="utf-8"))
         result = verifier(work)
+        state["tested_sha256"] = before
         state["last_test"] = result
         emit(folder, "verification", source="agent_tool", result=result)
         return json.dumps(result, ensure_ascii=False)
@@ -74,8 +76,12 @@ def build_registry(folder: Path, state, verifier=verify):
             raise ValueError("只允许提出 collector.py 修改；测试与数据契约不可改")
         if not state.get("last_test") or state["last_test"].get("infrastructure_error"):
             raise ValueError("先运行固定验收复现问题；基础设施失败不能当成代码故障")
+        # Text files are read with universal newlines on every platform.
+        args.content = args.content.replace("\r\n", "\n").replace("\r", "\n")
         ast.parse(args.content)
         before = resolve(args.path).read_text(encoding="utf-8")
+        if digest(before) != state.get("tested_sha256"):
+            raise ValueError("当前文件缺少对应的验收记录，请重新执行 run_tests")
         if before == args.content:
             raise ValueError("修改内容与当前文件相同")
         proposal_id = digest(before + "\0" + args.content)[:20]

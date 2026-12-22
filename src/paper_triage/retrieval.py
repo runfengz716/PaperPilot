@@ -74,7 +74,12 @@ def openalex(path, **params):
     cache = ROOT / ".local" / "indexes" / (key + ".json")
     with INDEX_LOCK:
         if cache.exists() and time.time() - cache.stat().st_mtime < 21600:
-            return json.loads(cache.read_text(encoding="utf-8"))
+            try:
+                cached = json.loads(cache.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and not cached.get("error"):
+                    return cached
+            except (ValueError, OSError):
+                pass
         data = _openalex(path, params)
         write_json(cache, data)
         return data
@@ -309,15 +314,42 @@ class Retriever:
     def page(self, key, fetch):
         path = self.folder / (digest(json.dumps(key, sort_keys=True)) + ".json")
         if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if self.valid_page(data) and ("cursor" not in key or "next" in data):
+                    return data
+            except (OSError, ValueError):
+                pass
+            self.warn("分页缓存损坏，已跳过缓存并重新请求该页。")
         data = fetch()
+        if not self.valid_page(data):
+            raise ValueError("检索服务返回了不完整的分页数据")
         write_json(path, data)
         return data
+
+    @staticmethod
+    def valid_page(data):
+        return (
+            isinstance(data, dict)
+            and isinstance(data.get("rows"), list)
+            and all(
+                isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("title"), str)
+                for row in data["rows"]
+            )
+            and all(type(data.get(k)) is int and data[k] >= 0 for k in ("total", "count"))
+            and len(data["rows"]) <= data["count"]
+            and (data.get("next") is None or isinstance(data["next"], str))
+        )
 
     def indexed(self, filters, limit, entity="", search=""):
         cursor = "*"
         scanned = 0
+        visited = set()
         while cursor:
+            if cursor in visited:
+                self.warn("OpenAlex 重复返回已访问的分页，已停止并保留已有结果。")
+                break
+            visited.add(cursor)
             params = dict(
                 filter=filters + ",locations.source.id:S4306400194"
                 if filters
@@ -346,14 +378,9 @@ class Retriever:
                 if entity:
                     p["candidate_for"] = entity
                 yield p
-            if (
-                scanned >= data["total"]
-                or not data["count"]
-                or (limit and scanned >= limit)
-                or data["next"] == cursor
-            ):
+            if scanned >= data["total"] or not data["count"] or (limit and scanned >= limit):
                 break
-            cursor = data["next"]
+            cursor = data.get("next")
         self.cover("OpenAlex " + entity, scanned, data["total"])
 
     def cover(self, source, scanned, total):
@@ -526,6 +553,11 @@ class Retriever:
                             include(p)
                     except RuntimeError as e:
                         self.warn(str(e))
+                    except InterruptedError:
+                        raise
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                        self.warn("OpenAlex 请求失败，分页数据不可用。")
+                        use_local = True
             if entity or not papers or use_local:
                 if not papers:
                     self.warn("在线未返回匹配记录，已补查本地论文库。")
@@ -536,4 +568,15 @@ class Retriever:
                         and papers[p["id"]]["window"] == "pending"
                     ):
                         include(p)
-        return sorted(papers.values(), key=lambda p: (localdate(p), p["id"]), reverse=True)
+        ordered = sorted(papers.values(), key=lambda p: (localdate(p), p["id"]), reverse=True)
+        if not limit:
+            return ordered
+        # Apply the user budget after merging all sources, including local fallback.
+        keep = set()
+        for window in ("current", "baseline", "pending"):
+            group = [p for p in ordered if p["window"] == window]
+            if len(group) > limit:
+                label = {"current": "当期", "baseline": "对照期", "pending": "待核实"}[window]
+                self.warn(f"{label}共匹配 {len(group)} 篇，按检索上限保留最新 {limit} 篇。")
+            keep.update(p["id"] for p in group[:limit])
+        return [p for p in ordered if p["id"] in keep]

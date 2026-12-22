@@ -15,7 +15,7 @@ from .fixtures import CASES, setup_fixture
 from .model import DeepSeekModel, ScriptedDemo
 from .runtime_tools import build_registry
 from .sandbox import verify
-from .storage import RUNS, digest, emit, load_run, new_id, run_lock, save_run
+from .storage import RUNS, digest, emit, load_run, new_id, replace_text, run_lock, save_run
 
 SYSTEM = """你是论文采集流水线故障排查助手。中文简短沟通。
 目标：读取契约和代码，运行固定测试复现，用实际工具结果说明根因，提交最小必要修复。
@@ -154,7 +154,7 @@ def approve(run_id, proposal_id, root: Path = RUNS, verifier=verify):
             raise ValueError("审批内容或原文件发生变化，请重新诊断并确认")
         backup = folder / "backups" / f"{proposal_id}.py"
         backup.parent.mkdir(exist_ok=True)
-        backup.write_text(before, encoding="utf-8")
+        replace_text(backup, before)
         state["status"] = "applying"
         state["approvals"].append(
             {
@@ -165,7 +165,7 @@ def approve(run_id, proposal_id, root: Path = RUNS, verifier=verify):
             }
         )
         save_run(folder, state)
-        file.write_text(p["content"], encoding="utf-8")
+        replace_text(file, p["content"])
         emit(folder, "approved_and_applied", proposal_id=proposal_id)
         if state["mode"] == "collection":
             from .collection import check_and_rerun
@@ -217,7 +217,7 @@ def rollback(run_id, root: Path = RUNS):
             from .collection import revert_active
 
             revert_active(folder, approval, backup)
-        file.write_text(backup.read_text(encoding="utf-8"), encoding="utf-8")
+        replace_text(file, backup.read_text(encoding="utf-8"))
         state["status"] = "rolled_back"
         if state["mode"] == "collection":
             state["collection"]["advice"] = "修改已回退。以上数据为回退前的历史结果。"
@@ -230,6 +230,18 @@ def reverify(run_id, root: Path = RUNS, verifier=verify):
     folder, _ = load_run(run_id, root)
     with run_lock(folder):
         _, state = load_run(run_id, root)
+        if state["status"] == "applying":
+            approval = state["approvals"][-1]
+            current = digest((folder / "workspace/collector.py").read_text(encoding="utf-8"))
+            if current == approval["before_sha256"]:
+                # The intent was recorded but the file replacement never completed.
+                state["approvals"].pop()
+                state["status"] = "awaiting_approval"
+                save_run(folder, state)
+                emit(folder, "interrupted_before_apply", proposal_id=state["proposal_id"])
+                return state
+            if current != approval["after_sha256"]:
+                raise ValueError("审批中断后文件发生变化，请手动核对差异")
         if state["mode"] == "collection":
             from .collection import check_and_rerun, verify_collector
 

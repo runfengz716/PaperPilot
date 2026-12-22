@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from datetime import datetime, timedelta
 
 from .model import DeepSeekModel
@@ -36,6 +37,8 @@ class ModelSession:
 
     def __call__(self, role, instructions, payload, *, timeout=95, max_retries=1, max_tokens=6000):
         self.progress(f"{role} · 正在请求模型")
+        started = time.monotonic()
+        used, status = 0, "调用失败"
         try:
             response = self.model.client.with_options(
                 timeout=timeout, max_retries=max_retries
@@ -55,10 +58,13 @@ class ModelSession:
                 extra_body={"thinking": {"type": "disabled"}},
             )
             if response.usage:
-                self.stats["tokens"] += response.usage.total_tokens
+                used = response.usage.total_tokens or 0
+                self.stats["tokens"] += used
+            status = "格式错误"
             content = response.choices[0].message.content or ""
             parsed = json.loads(content)
             if isinstance(parsed, dict):
+                status = "已返回"
                 return parsed
             raise ValueError
         except (ValueError, IndexError, TypeError):
@@ -67,9 +73,25 @@ class ModelSession:
             code = getattr(e, "status_code", None)
             hint = {402: "余额不足", 401: "密钥认证失败", 429: "请求限流"}.get(code, "网络超时或模型不可用")
             raise RuntimeError(f"{role} 调用失败，{hint}。") from None
+        finally:
+            # Store aggregate telemetry only. Never log prompt text or provider exceptions.
+            calls = self.stats.setdefault("modelCalls", [])
+            calls.append(
+                {
+                    "role": role,
+                    "ms": round(1000 * (time.monotonic() - started)),
+                    "tokens": used,
+                    "status": status,
+                }
+            )
 
 
 def validate(body):
+    if "ai" in body and type(body["ai"]) is not bool:
+        raise ValueError("请明确选择是否启用 AI 分析")
+    for field, size in (("entity", 200), ("choice", 200), ("parent", 80)):
+        if field in body and (not isinstance(body[field], str) or len(body[field]) > size):
+            raise ValueError("研究参数无效 " + field)
     if not isinstance(body.get("question"), str) or not 1 <= len(body["question"].strip()) <= 2000:
         raise ValueError("请输入 1 至 2000 字的研究问题")
     for key, options in dict(
@@ -87,11 +109,34 @@ def validate(body):
         raise ValueError("请先选择上轮结果")
 
 
+NUM = r"(?:\d+|[零〇一二两三四五六七八九十百千万]+)"
+ORDER = re.compile(rf"第\s*({NUM})\s*(篇|名|条|个方向|个主题|个领域|个路线|类|项|方向|主题)")
+MULTIPLE = re.compile(
+    rf"第\s*{NUM}\s*(?:篇|名|条|项)?\s*(?:和|与|及|、|,|，|至|到|-)\s*第?\s*{NUM}\s*(?:篇|名|条|项)"
+)
+
+
+def _amount(raw):
+    if raw.isdecimal():
+        return int(raw)
+    raw = raw.replace("两", "二")
+    match = re.fullmatch(r"([一二三四五六七八九]?)十([一二三四五六七八九]?)", raw)
+    digits = "零一二三四五六七八九"
+    if match:
+        return digits.index(match[1] or "一") * 10 + digits.index(match[2] or "零")
+    if len(raw) == 1 and raw in digits:
+        return digits.index(raw)
+    raise ValueError("请使用阿拉伯数字填写时间或序号，例如 120 天。")
+
+
 def ordinal(question):
-    index = re.search(r"第\s*([一二三四五六七八九十]|\d+)\s*(?:个|条|篇|项|类|名)?", question)
-    if index:
-        return int(index[1]) if index[1].isdigit() else 1 + "一二三四五六七八九十".index(index[1])
-    return 0
+    match = ORDER.search(question)
+    if not match:
+        return 0
+    idx = _amount(match[1])
+    if idx < 1:
+        raise ValueError("论文与方向的编号从 1 开始。")
+    return idx
 
 
 def plan_request(body, previous, ask, warn, today=None):
@@ -102,7 +147,16 @@ def plan_request(body, previous, ask, warn, today=None):
     report = previous.get("result") or {}
     hint = {}
     ids = list(dict.fromkeys(re.findall(PID, q)))[:20]
-    if ask and not ids:
+    order = ORDER.search(q)
+    if not ids and MULTIPLE.search(q):
+        raise ValueError("请一次展开一个编号，或用知识库追问多篇论文。")
+    if order and not ids:
+        ordinal(q)
+        if not previous:
+            raise ValueError("请先打开一份研究报告，再按编号追问。")
+        if len(ORDER.findall(q)) > 1:
+            raise ValueError("请一次展开一个编号，或用知识库追问多篇论文。")
+    if ask and not ids and not order:
         try:
             hint = ask(
                 "调度 Agent",
@@ -114,6 +168,8 @@ mode 只能 trend 领域对比、digest 日报排名、profile 人物或机构�
                     summary=report.get("markdown", "")[:1800],
                 ),
             )
+            if not isinstance(hint, dict):
+                hint = {}
         except RuntimeError as exc:
             warn(str(exc) + " 已用本地规则解析。")
     mode = body.get("mode", "auto")
@@ -129,7 +185,8 @@ mode 只能 trend 领域对比、digest 日报排名、profile 人物或机构�
             mode = "trend"
 
     def opt(k):
-        return str(hint.get(k) or "")[:100]
+        value = hint.get(k)
+        return value[:100] if isinstance(value, str) else ""
 
     entity = clean(body.get("entity") or opt("entity")) if not ids else ""
     if entity.casefold() in ("null", "none", "无", "未知", "ai", "agent", "机器学习", "人工智能"):
@@ -206,10 +263,10 @@ mode 只能 trend 领域对比、digest 日报排名、profile 人物或机构�
     if entity and re.search(r"全部论文|所有论文|全部成果|所有年份", q):
         terms, cats = [], []
     days = hint.get("days")
-    if not isinstance(days, int) or not 0 <= days <= 36500:
+    if type(days) is not int or not 0 <= days <= 36500:
         days = 0 if entity else 7
-    if m := re.search(r"([一二两三四五六七八九十]|\d+)\s*(天|周|个月|月|年)", q):
-        n = int(m[1]) if m[1].isdigit() else 1 + "一二三四五六七八九十".index(m[1].replace("两", "二"))
+    if m := re.search(rf"({NUM})\s*(天|周|个月|月|年)", q):
+        n = _amount(m[1])
         if not (m[2] == "年" and n > 1900):
             days = n * {"天": 1, "周": 7, "月": 30, "个月": 30, "年": 365}[m[2]]
     elif "今天" in q or "今日" in q:
@@ -232,9 +289,9 @@ mode 只能 trend 领域对比、digest 日报排名、profile 人物或机构�
         source = "saved"
     if source == "auto" and re.search("已关注|我关注的", q):
         source = "followed"
-    index = ordinal(q)
+    index = ordinal(q) if not ids else 0
     if previous and index and not ids:
-        if re.search("方向|主题|路线|领域", q):
+        if order[2] not in ("篇", "名", "条"):
             topics = report.get("topics", [])
             if index > len(topics):
                 raise ValueError("上一轮没有这个编号的主题，请按主题名称提问。")
@@ -242,15 +299,20 @@ mode 只能 trend 领域对比、digest 日报排名、profile 人物或机构�
             ids, topic = t["ids"], t["name"]
             entity = ""
             source = "previous"
-        elif re.search(r"第.{1,5}(篇|名)", q):
-            ranked = report.get("ranking") or previous.get("papers", [])
+            if mode == "profile":
+                mode = "trend"
+        else:
+            ranked = report.get("ranking", [])
             if index > len(ranked):
                 raise ValueError("上一轮没有这个编号的论文")
             ids = [ranked[index - 1]["id"]]
+            topic = ids[0]
             entity = ""
             source = "previous"
             if mode != "digest":
                 mode = "paper"
+    if ids:
+        cats, terms = [], []
     if source == "previous" and not previous:
         raise ValueError("请先选择上轮研究任务")
     if ids or (

@@ -34,7 +34,7 @@ PROMPT = """你是中文论文采集故障排查工程师。读取 run.log、sam
 
 
 def config_for(days=7, limit=50):
-    if not 1 <= days <= 31 or not 1 <= limit <= 500:
+    if type(days) is not int or type(limit) is not int or not 1 <= days <= 31 or not 1 <= limit <= 500:
         raise ValueError("天数范围 1–31，篇数范围 1–500")
     today = datetime.now(timezone.utc).date()
     return dict(
@@ -59,19 +59,30 @@ def inspect_output(out, cfg, code, log):
         rows = data
         with (out / "papers.csv").open(encoding="utf-8-sig", newline="") as stream:
             table = list(csv.DictReader(stream))
-        if len(rows) != metrics.get("count") or [r["id"] for r in rows] != [r["id"] for r in table]:
+        if (
+            type(metrics.get("count")) is not int
+            or len(rows) != metrics.get("count")
+            or [r["id"] for r in rows] != [r["id"] for r in table]
+        ):
             issues.append("CSV、JSON 的论文编号或统计数量不一致")
         elif any(
             not all(row.get(k) for k in ("title", "authors", "published", "abstract", "url", "source"))
             for row in table
         ):
             issues.append("CSV 必要字段缺失")
+        if not metrics.get("fallback_reason"):
+            if any(type(metrics.get(k)) is not int for k in ("requests", "scanned", "api_total")) or (
+                metrics["requests"] < 1 or min(metrics["scanned"], metrics["api_total"]) < len(rows)
+            ):
+                issues.append("缺少有效的主源请求和扫描记录")
+            if any(row.get("source") != "arXiv API" for row in rows):
+                issues.append("非主源论文缺少备选来源说明")
         if len(rows) > cfg["max_results"]:
             issues.append("超过本次采集上限")
         if len({re.sub(r"v\d+$", "", r["id"]) for r in rows}) != len(rows):
             issues.append("存在重复论文编号")
         bad = 0
-        for r in rows:
+        for idx, r in enumerate(rows):
             published = datetime.fromisoformat(r["published"]).astimezone(timezone.utc).date()
             if (
                 not cfg["start_date"] <= str(published) <= cfg["end_date"]
@@ -79,11 +90,24 @@ def inspect_output(out, cfg, code, log):
                 or r["url"] != "https://arxiv.org/abs/" + r["id"]
                 or not r["title"].strip()
                 or not r["abstract"].strip()
+                or not isinstance(r["authors"], list)
                 or not r["authors"]
+                or not all(isinstance(a, str) and a.strip() for a in r["authors"])
+                or not isinstance(r["categories"], list)
+                or not all(isinstance(k, str) for k in r["categories"])
                 or r["source"] not in ("arXiv API", "Hugging Face Daily Papers")
                 or (r["source"] == "arXiv API" and not set(cfg["categories"]).intersection(r["categories"]))
             ):
                 bad += 1
+                continue
+            if idx < len(table):
+                for key in ("title", "authors", "published", "categories", "abstract", "url", "source"):
+                    value = "; ".join(r[key]) if isinstance(r[key], list) else r[key]
+                    if value.lstrip().startswith(("=", "+", "-", "@")):
+                        value = "'" + value
+                    if table[idx].get(key) != value:
+                        issues.append("CSV 与 JSON 的论文字段内容不一致")
+                        break
         if bad:
             issues.append(f"{bad} 篇的日期、编号、来源、分类或必要字段异常")
         if metrics.get("invalid_records"):
@@ -94,7 +118,7 @@ def inspect_output(out, cfg, code, log):
             return "empty", ["接口返回 0 条，请稍后重试或增加查询天数"], 0
         if not rows:
             issues.append("没有可用论文")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, csv.Error) as exc:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, csv.Error) as exc:
         issues.append(f"结果文件缺失或格式异常（{type(exc).__name__}）")
     if code:
         issues.insert(0, f"采集进程退出码 {code}")
@@ -412,7 +436,7 @@ def start_collection(cfg, root=RUNS, *, ai=True, model=None, source=SOURCE, lega
     from .engine import diagnose
 
     run_id = run_id or new_id()
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}",run_id):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", run_id):
         raise ValueError("无效任务编号")
     folder = root / run_id
     work = folder / "workspace"

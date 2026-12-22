@@ -2,7 +2,7 @@
 
 **从一句研究问题，到一份能回查原文的论文日报。** PaperPilot 支持跟踪 arXiv 论文、比较两个时间窗口的研究方向、按作者或机构整理候选成果，以及在本地知识库中带着证据追问。
 
-[快速启动](#快速启动) · [架构与代码入口](#架构与代码入口) · [验证记录](docs/evaluation.md) · [使用指南](docs/guide.md) · [上游声明](THIRD_PARTY.md)
+[快速启动](#快速启动) · [架构与代码入口](#架构与代码入口) · [验证记录](docs/evaluation.md) · [产品审查与工程实测](docs/产品审查与工程实测.md) · [使用指南](docs/guide.md) · [上游声明](THIRD_PARTY.md)
 
 ![PaperPilot 知识库实拍。左侧按编号展示多智能体论文，右侧展示摘要片段和原文链接。](docs/assets/knowledge.png)
 

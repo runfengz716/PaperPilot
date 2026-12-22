@@ -50,6 +50,12 @@ dialog .pp-history{padding:18px}
 .pp-response>.pp-flex>.subtle{margin-left:auto}
 .pp-sub{font-size:13px;color:#708178;margin:6px 0}
 .pp-count{font-size:13px;color:#476453;gap:20px}
+.pp-review{background:#f2f7f4;border-left:3px solid #7da38c;padding:10px 16px;margin-top:14px;color:#355d49;font-size:13px;line-height:1.65}
+.pp-review p{margin:0 0 5px;color:#77511c}
+.pp-review summary{cursor:pointer;padding:4px 0;color:#14593e;font-weight:550}
+.pp-review small{display:block;color:#526759;margin-top:6px}
+.pp-audit-line{display:flex;flex-wrap:wrap;gap:2px 14px;padding:3px 0;font-variant-numeric:tabular-nums}
+.pp-audit-line span{white-space:nowrap}
 .pp-log{padding:12px 16px;background:#f5f8f5;font-size:13px;color:#547260;border-radius:9px;margin-top:14px}
 .pp-log summary{cursor:pointer}
 .pp-log p{border-left:1px solid #98b9a6;padding:5px 14px;margin:2px 6px}

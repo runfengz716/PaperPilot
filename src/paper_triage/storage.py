@@ -15,11 +15,28 @@ def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def write_json(path: Path, data):
+def replace_text(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    # A shared .tmp can be renamed by another writer before this write finishes.
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError as exc:
+                # On Windows a reader or a simultaneous rename can briefly
+                # deny FILE_SHARE_DELETE. Never truncate the destination.
+                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                    raise
+                time.sleep(0.01 * 2**attempt)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def write_json(path: Path, data):
+    replace_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def load_run(run_id: str, root: Path = RUNS):
@@ -44,17 +61,22 @@ def emit(folder: Path, event: str, **fields):
 
 @contextmanager
 def run_lock(folder: Path):
-    lock = folder / ".lock"
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError as exc:
-        raise RuntimeError("该任务正在执行；不要同时审批或恢复同一任务。") from exc
-    try:
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
+    # Kernel ownership survives concurrent opens but ends even on abrupt exit.
+    # Never unlink the lock file: two handles could then lock different inodes.
+    with (folder / ".lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("该任务正在执行；不要同时审批或恢复同一任务。") from exc
         yield
-    finally:
-        lock.unlink(missing_ok=True)
 
 
 def new_id():

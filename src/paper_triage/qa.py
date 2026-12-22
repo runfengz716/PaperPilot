@@ -8,7 +8,8 @@ import unicodedata
 from functools import cached_property
 
 from .dispatcher import ModelSession
-from .knowledge import Knowledge
+from .evidence import numbers, unsafe_text
+from .knowledge import Knowledge, canonical_papers, has_new_topic
 from .retrieval import PID
 
 INSTRUCTIONS = """仅根据 evidence 里各条 snippet 的内容回答 question。previous 只用于消解指代。
@@ -46,25 +47,32 @@ def _scope(question, previous, ids):
         or any(not isinstance(pid, str) or not re.fullmatch(PID, pid) for pid in ids)
     ):
         raise ValueError("请重新检索后再追问。")
-    if not previous or not ids:
+    if not ids:
         return []
-    digits = "一二三四五六七八九十"
-    indices = re.findall(r"第\s*(\d+|[一二三四五六七八九十])\s*[篇条项]|[\[【](\d+)[\]】]", question)
+    if not previous or len(ids) != len(set(ids)):
+        raise ValueError("上轮结果不完整，请重新检索后再追问。")
+    question = unicodedata.normalize("NFKC", question)
+    digits = {s: i for i, s in enumerate("零一二三四五六七八九十")}
+    digits.update({"十一": 11, "十二": 12, "两": 2})
+    numeral = r"(?:\d+|[零一二三四五六七八九十百两]+)"
+    indices = []
+    for match in re.finditer(
+        rf"第\s*({numeral}(?:\s*(?:和|与|及|、|,|至|到|-)\s*第?\s*{numeral})*)\s*[篇条项]"
+        r"|[\[【]\s*(\d+)\s*[\]】]",
+        question,
+    ):
+        group = match[1] or match[2]
+        values = [int(x) if x.isdecimal() else digits.get(x, 0) for x in re.findall(numeral, group)]
+        if not all(1 <= i <= len(ids) for i in values):
+            raise ValueError(f"上轮只有 {len(ids)} 条结果，请核对引用编号。")
+        if re.search("至|到|-", group):
+            if len(values) != 2 or values[0] > values[1]:
+                raise ValueError("请按从小到大的顺序指定一个连续范围。")
+            values = range(values[0], values[1] + 1)
+        indices.extend(values)
     if not indices:
         return ids
-    selected = []
-    for ordinal, bracket in indices:
-        value = ordinal or bracket
-        i = digits.index(value) + 1 if value in digits else int(value)
-        if not 1 <= i <= len(ids):
-            raise ValueError(f"上轮只有 {len(ids)} 条结果，请核对引用编号。")
-        if ids[i - 1] not in selected:
-            selected.append(ids[i - 1])
-    return selected
-
-
-def _numbers(text):
-    return set(re.findall(r"\d+(?:[.,]\d+)*%?", unicodedata.normalize("NFKC", text)))
+    return list(dict.fromkeys(ids[i - 1] for i in indices))
 
 
 def _check(result, evidence):
@@ -83,11 +91,13 @@ def _check(result, evidence):
         text, quote = text.strip(), quote.strip()
         if not 20 <= len(quote) <= 240 or quote not in evidence[ref]["snippet"]:
             continue
-        if not 3 <= len(text) <= 300 or re.search(r"[\r\n\[\]【】<>]|https?://|www\.", text, re.IGNORECASE):
+        if not 3 <= len(text) <= 300:
             continue
-        if not _numbers(text) <= _numbers(quote):
+        if not numbers(text) <= numbers(quote):
             continue
-        if re.search(r"[\x00-\x1f]", text) or re.search(r"[［］]", text):
+        if unsafe_text(text):
+            continue
+        if re.search(r"[\[\]【】<>]", unicodedata.normalize("NFKC", text)):
             continue
         accepted[ref] = (text, quote)
     return accepted, len(accepted) < len(claims)
@@ -122,15 +132,18 @@ class GroundedQA:
         if scope:
             saved = set(scope) if saved is None else saved.intersection(scope)
         with self.lock:
-            papers = {p["id"]: p for p in self.workbench.library()}
-            stats = self.index.sync(list(papers.values()))
+            papers = canonical_papers(self.workbench.library())
+            stats = self.index.sync_canonical(papers)
             query = question if scope else (question + " " + previous).strip()
             hits = self.index.search(query, limit, saved=saved, days=days, kind=kind)
             if scope:
                 # Keep the actual papers in view for questions like "第二篇的局限是什么".
                 matches = {h["id"]: h for h in hits}
-                for h in self.index.search(" ".join(scope), len(scope), saved=saved, days=days, kind=kind):
-                    matches.setdefault(h["id"], h)
+                if not has_new_topic(question):
+                    for h in self.index.search(
+                        " ".join(scope), len(scope), saved=saved, days=days, kind=kind
+                    ):
+                        matches.setdefault(h["id"], h)
                 hits = [matches[pid] for pid in scope if pid in matches][:limit]
         for hit in hits:
             hit["paper"] = papers[hit["id"]]
@@ -144,7 +157,11 @@ class GroundedQA:
             "tokens": 0,
         }
         if not hits:
-            output["warning"] = "当前范围没有匹配的论文。可放宽筛选或改用英文关键词。未调用模型。"
+            output["warning"] = (
+                "上轮论文中没有匹配的证据，请取消追问或调整筛选。未调用模型。"
+                if scope
+                else "当前范围没有匹配的论文。可放宽筛选或改用英文关键词。未调用模型。"
+            )
             return output
         if not body.get("ai"):
             return output

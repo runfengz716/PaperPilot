@@ -206,7 +206,7 @@ def collect(config, output, fetch=None, pause=time.sleep):
                 record = {k: "; ".join(paper[k]) if isinstance(paper[k], list) else paper[k] for k in fields}
                 # Prevent spreadsheet formula execution when opening scraped strings.
                 record = {
-                    k: "'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@")) else v
+                    k: "'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v
                     for k, v in record.items()
                 }
                 writer.writerow(record)
