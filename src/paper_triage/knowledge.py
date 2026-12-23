@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from .evidence import read_page_cache
 from .retrieval import CN, PID, localdate
 from .storage import digest
 
@@ -166,17 +167,10 @@ def _pages(cache, p):
     key = digest(p["url"] + str(p.get("updated")) + str(p.get("version")))
     if key not in cache:
         return []
-    try:
-        level, pages = json.loads(cache[key].read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+    cached = read_page_cache(cache[key])
+    if not cached:
         return []
-    if level not in ("full", "excerpt") or not isinstance(pages, dict):
-        return []
-    return [
-        (int(m[1]), s)
-        for label, s in pages.items()
-        if (m := re.fullmatch(r"第([1-9]\d{0,4})页", label)) and isinstance(s, str) and s.strip()
-    ]
+    return [(int(label[1:-1]), text) for label, text in cached[1].items()]
 
 
 def canonical_papers(papers):

@@ -33,3 +33,13 @@ test("restore valid records in selection order without duplicates and cap width"
   assert.deepEqual(shortlist({},entries),[]);
   assert.equal(ris([]),"");
 });
+
+test("join the exact version regardless of list order and never borrow a pending record",()=>{
+  const old={...paper,version:id+"v1",title:"Old"};
+  const pending={...paper,window:"pending",title:"Pending"};
+  for(const rows of [[paper,old,pending],[pending,old,paper]]){
+    assert.equal(catalogue(rows,[card]).get(id).paper,paper);
+  }
+  assert.equal(catalogue([old,pending],[card]).size,0);
+  assert.equal(catalogue([{...paper,version:null}],[card]).size,0);
+});

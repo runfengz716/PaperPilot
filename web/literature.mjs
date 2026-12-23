@@ -4,18 +4,23 @@ const clean = value => typeof value === "string" ? value.replace(/[\s\x00-\x1f\x
 
 // Only join records from the same report window and version. Never export model text as metadata.
 export function catalogue(papers, cards) {
-  const source = new Map(papers.map(p=>[p.id,p]));
+  const source = new Map();
+  for(const p of papers){
+    if(!["current","baseline"].includes(p.window))continue;
+    const ref=p.version||p.id;
+    const previous=source.get(ref);
+    if(!previous||(!previous.abstract&&p.abstract))source.set(ref,p);
+  }
   const entries = new Map();
   for (const card of cards) {
-    const paper=source.get(card.id);
-    if (!paper || !base.test(card.id) || !clean(paper.title) ||
-        !["current","baseline"].includes(paper.window) || card.window!==paper.window) continue;
-    const prefix="https://arxiv.org/abs/"+paper.id;
+    if (!base.test(card.id)) continue;
+    const prefix="https://arxiv.org/abs/"+card.id;
     if (typeof card.url!=="string" || !card.url.startsWith(prefix)) continue;
     const suffix=card.url.slice(prefix.length);
     if (suffix && !/^v[1-9]\d{0,3}$/.test(suffix)) continue;
-    const ref=paper.id+suffix;
-    if (paper.version && paper.version!==ref) continue;
+    const ref=card.id+suffix;
+    const paper=source.get(ref);
+    if(!paper || paper.id!==card.id || card.window!==paper.window || !clean(paper.title))continue;
     entries.set(card.id,{paper,card,ref,pinned:Boolean(suffix)});
   }
   return entries;

@@ -62,11 +62,27 @@ function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
   }
   const [tab,go]=useState("report"),[paper,setPaper]=useState(null),[q,search]=useState(""),[scope,filter]=useState(""),[n,more]=useState(20),[refs,report]=useState("");
   const show=(p)=>{setPaper(p);report("")};
-  const find=(id)=>papers.find(p=>p.id===id)||cards.find(p=>p.id===id)||ranking.find(p=>p.id===id);
-  const card=paper && cards.find(p=>p.id===paper.id);
-  const detail=paper&&ranking.find(p=>p.id===paper.id);
-  const display=tab==="ranks"?ranking:tab==="cards"?cards:papers;
-  const list=tab==="report"?[]:display.filter(p=>(!scope||p.window===scope)&&[p.id,p.title,p.authors,p.headline].join(" ").toLowerCase().includes(q.toLowerCase().trim()));
+  const byId=React.useMemo(()=>{
+    const index=new Map(papers.map(p=>[p.id,p]));
+    for(const [id,entry] of entries)index.set(id,entry.paper);
+    return index;
+  },[papers,entries]);
+  const ranks=React.useMemo(()=>new Map(ranking.map(p=>[p.id,p.rank])),[ranking]);
+  const orderedCards=React.useMemo(()=>[...cards].sort((a,b)=>(ranks.get(a.id)??Infinity)-(ranks.get(b.id)??Infinity)),[cards,ranks]);
+  const find=(id)=>byId.get(id)||cards.find(p=>p.id===id)||ranking.find(p=>p.id===id);
+  const selected=paper&&entries.get(paper.id);
+  const card=selected&&selected.paper===paper?selected.card:null;
+  const detail=card&&ranking.find(p=>p.id===paper.id);
+  const display=tab==="ranks"?ranking:tab==="cards"?orderedCards:papers;
+  const query=q.trim().toLowerCase();
+  const list=React.useMemo(()=>{
+    if(tab==="report"||tab==="compare")return [];
+    if(!query&&!scope)return display;
+    return display.filter(p=>{
+      const source=tab==="papers"?p:byId.get(p.id);
+      return (!scope||p.window===scope)&&[p.id,source?.version,p.title,source?.authors,p.headline].join(" ").toLowerCase().includes(query);
+    });
+  },[tab,display,query,scope,byId]);
   async function references(){
     report("正在查找参考文献与被引论文…");
     try {const r=await api("network",{action:"references",id:paper.id},token);report(r.message||"已更新信号源")}
@@ -83,7 +99,9 @@ function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
       {[["report","研究报告"],["cards","解读",cards.length],["compare","对照",selection.records.length],["ranks","评分",ranking.length],["papers","论文",papers.length]].map(([k,t,count])=>
         <button key={k} className={tab===k?"active":""} onClick={()=>{go(k);search("");filter("");more(20)}}>{t} {count}</button>)}
     </div>
-    {tab==="compare" ? <Compare selection={selection} show={show} browse={()=>go("cards")}/> : tab==="report" ? <>
+    {tab==="compare" ? <Compare selection={selection} show={show} browse={()=>{search("");filter("");more(20);go("cards")}}/> : tab==="report" ? <>
+      {run.plan?.mode==="digest"&&ranking.length>0&&!markdown.includes("论文编号对应评分总排名")&&
+        <p className="hint">历史日报按栏目编号。追问「第几篇」时请以评分总排名为准，或点论文链接继续精读。</p>}
       <div className="pp-prose">
         <Markdown skipHtml remarkPlugins={[gfm]} components={{a:({href,children})=>{
           if (!/^https?:\/\//i.test(href||"")) return <span>{children}</span>;
@@ -107,18 +125,19 @@ function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
       {tab==="papers"&&!!run.stats.pending&&<div className="pp-flex"><button disabled={!checked.length} onClick={confirmBatch} className="subtle">核实所选归属 · {checked.length}</button><small>{reviewNote||"请先逐篇核对原文署名"}</small></div>}
       {list.slice(0,n).map((p,i)=><div key={p.id+i} style={{display:"flex",alignItems:"center",gap:8}}>
         {p.window==="pending"&&<input type="checkbox" aria-label={"核对 "+p.id} style={{width:17,height:17,flexShrink:0}} checked={checked.includes(p.id)} onChange={e=>check(e.target.checked?[...checked,p.id]:checked.filter(id=>id!==p.id))}/>}
-        <button className="pp-paper" style={{minWidth:0}} onClick={()=>show(find(p.id)||p)}>
+        <button className="pp-paper" style={{minWidth:0}} onClick={()=>show(tab==="papers"?p:find(p.id)||p)}>
         {tab==="ranks"&&<strong>{p.score}<small> /100</small></strong>}
         <div>
           <b>{p.headline||p.title}</b>
           <div className="pp-sub">
             {tab==="ranks"?(p.ai?"AI 复评":"本地初筛")+" · 第 "+p.rank+" 名"+(p.selected?" · 已入选":""):
-             [p.window==="pending"?"待核实":p.window==="baseline"?"对照期":"本期",p.published?.slice(0,10),p.authors?.slice(0,3).join("、"),p.section].filter(Boolean).join(" · ")}
+             [ranks.has(p.id)?"第 "+ranks.get(p.id)+" 名":null,p.window==="pending"?"待核实":p.window==="baseline"?"对照期":"本期",
+              tab==="cards"?(p.ai?"AI 复评":"本地提取"):null,(p.published||byId.get(p.id)?.published)?.slice(0,10),(p.authors||byId.get(p.id)?.authors)?.slice(0,3).join("、"),p.section].filter(Boolean).join(" · ")}
           </div>
           {(p.summary||p.reason)&&<p>{p.summary||p.reason}</p>}
         </div>
         <ChevronRight size={17}/>
-      </button>{selection.pick(p.id)}</div>)}
+      </button>{(tab!=="papers"||entries.get(p.id)?.paper===p)&&selection.pick(p.id)}</div>)}
       {!list.length && <div className="empty">暂无符合条件的结果</div>}
       {list.length>n&&<button className="plain" onClick={()=>more(n+30)}>再看 {Math.min(list.length-n,30)} 篇</button>}
     </div>}
@@ -129,7 +148,7 @@ function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
     {paper&&<Modal title="论文证据" onClose={()=>show(null)} wide>
       <div className="detail pp-evidence">
         <h3>{paper.title}</h3>
-        <p className="hint">{paper.authors?.join(", ")} · {paper.published?.slice(0,10)} · {paper.id}</p>
+        <p className="hint">{paper.authors?.join(", ")} · {paper.published?.slice(0,10)} · {paper.version||paper.id}{detail&&" · 第 "+detail.rank+" 名"}</p>
         {paper.evidence&&<p className="advice">{paper.evidence}</p>}
         {paper.repo&&<a href={paper.repo} target="_blank" rel="noreferrer">查看开源仓库 ↗</a>}
         {paper.collection_page?.startsWith("https://")&&<a href={paper.collection_page} target="_blank" rel="noreferrer">查看实验室成果页 ↗</a>}
@@ -149,11 +168,11 @@ function Answer({run,notify,Modal,token,saved,toggle,api,ask,signals}) {
         {paper.abstract&&<><h4>原始摘要</h4><p className="abstract">{paper.abstract}</p></>}
         {refs&&<p className="hint">{refs} <button onClick={signals}>查看信号源 →</button></p>}
         <footer className="multi">
-          {selection.pick(paper.id)}
+          {entries.get(paper.id)?.paper===paper&&selection.pick(paper.id)}
           <button className="subtle" onClick={()=>toggle(paper)}><Bookmark size={15} fill={saved.includes(paper.id)?"currentColor":"none"}/>{saved.includes(paper.id)?"已收藏":"收藏"}</button>
           <button className="subtle" onClick={references} disabled={refs.startsWith("正在")}><Network size={15}/>发现引用作者</button>
           <button className="subtle" onClick={()=>{show(null);ask("精读 arXiv "+paper.id+" 的方法、实验和局限。","paper")}}>继续精读</button>
-          <a className="primary" href={card?.url||"https://arxiv.org/abs/"+paper.id} target="_blank" rel="noreferrer">原文 <ArrowUpRight size={15}/></a>
+          <a className="primary" href={card?.url||"https://arxiv.org/abs/"+(paper.version||paper.id)} target="_blank" rel="noreferrer">原文 <ArrowUpRight size={15}/></a>
         </footer>
       </div>
     </Modal>}
@@ -206,7 +225,7 @@ export default function Research(props){
     else if(!visible&&location.hash.startsWith("#research/"))window.history.replaceState(null,"",location.pathname);
   },[visible,id]);
   const current=id&&run?.id===id?run:null;
-  const config={...v,ai:v.ai??(index.configured===true)};
+  const config={...v,ai:v.ai??(index.configured===true&&(!id||current?.ai===true))};
   const patch=x=>set(s=>({...s,...x}));
   const trigger=(text,opts={})=>{type(text);patch(opts);requestAnimationFrame(()=>input.current?.focus())};
   const open=next=>{select(next);if(!next)window.history.replaceState(null,"",location.pathname);type("");dialog("");set(s=>({...defaults,ai:s.ai}));warn("");window.scrollTo(0,0)};
@@ -275,7 +294,7 @@ export default function Research(props){
     {!index.runs.length?<p>发起研究后，可在这里回看报告或继续追问。</p>:!records.length&&modal==="history"?<p>没有找到相关记录</p>:null}
   </div>;
   const composer=<form onSubmit={submit} className={"pp-chat "+(id?"follow":"")}>
-    <textarea ref={input} aria-label="研究问题" value={question} rows={id?2:3} placeholder={id?"继续追问，或选取上轮论文生成日报…":"输入研究主题、研究者姓名、实验室或 arXiv 编号…"} maxLength={2000}
+    <textarea ref={input} aria-label="研究问题" value={question} rows={id?2:3} placeholder={id?"按评分总排名追问「第二篇」，或直接输入 arXiv 编号…":"输入研究主题、研究者姓名、实验室或 arXiv 编号…"} maxLength={2000}
       onChange={e=>type(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();submit(e)}}}/>
     <div className="pp-toolbar">
       <Select label="研究类型" value={config.mode} options={modes} onChange={mode=>patch({mode})}/>

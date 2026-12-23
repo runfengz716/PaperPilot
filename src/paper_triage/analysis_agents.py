@@ -15,7 +15,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .evidence import numbers, unsafe_text
+from .evidence import numbers, read_page_cache, unsafe_text
 from .storage import digest, write_json
 
 RUBRIC = {"相关性": 25, "创新线索": 20, "证据": 25, "价值": 20, "复现": 10}
@@ -62,6 +62,9 @@ def _link(paper, label=None):
 
 
 def _normalise(papers):
+    def revision(row):
+        return row["version_number"], str(row.get("updated") or ""), len(row["abstract"])
+
     unique = {}
     for row in papers:
         raw = str(row.get("id", ""))
@@ -83,10 +86,7 @@ def _normalise(papers):
         except (KeyError, ValueError):
             p["day"] = "未知日期"
         old = unique.get(pid)
-        if not old or (str(p.get("updated", "")), p["version_number"]) > (
-            str(old.get("updated", "")),
-            old["version_number"],
-        ):
+        if not old or revision(p) > revision(old):
             unique[pid] = p
     return list(unique.values())
 
@@ -197,7 +197,12 @@ def _pdf(p, cache_dir):
     key = digest(p["url"] + str(p.get("updated")) + str(p.get("version")))
     path = cache_dir / "pages" / f"{key}.json"
     if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
+        cached = read_page_cache(path)
+        if cached:
+            if cached[0] == "excerpt":
+                return "excerpt", {label: text[:2100] for label, text in cached[1].items()}
+            return cached
+        # A malformed cache is a miss. The normal bounded download can repair it.
     import pymupdf
 
     with _pdf_lock:
@@ -271,7 +276,10 @@ def _index(data):
     items = data.get("items", []) if isinstance(data, dict) else []
     if not isinstance(items, list):
         return {}
-    return {v["id"]: v for v in items if isinstance(v, dict) and isinstance(v.get("id"), str)}
+    # Conflicting answers for a single paper have no reliable ordering.
+    rows = [v for v in items if isinstance(v, dict) and isinstance(v.get("id"), str)]
+    counts = Counter(v["id"] for v in rows)
+    return {v["id"]: v for v in rows if counts[v["id"]] == 1}
 
 
 def _read_card(raw, pages, original):
@@ -529,16 +537,18 @@ def _overview(plan, current, baseline, topics, papers, cards):
 
 
 def _digest(ranking, cards, papers):
-    selected = [cards[r["id"]] for r in ranking if r["selected"]]
+    selected = [r for r in ranking if r["selected"]]
     out = []
     if len(selected) < 10:
         out.append(f"本期可入选 {len(selected)} 篇，未补位。")
     groups = defaultdict(list)
-    for i, c in enumerate(selected):
-        groups["头条" if i < 3 else c["section"]].append(c)
+    for i, row in enumerate(selected):
+        c = cards[row["id"]]
+        groups["头条" if i < 3 else c["section"]].append((row["rank"], c))
+    out.append("论文编号对应评分总排名，按栏目展示。按编号追问时请使用标题前的数字。")
     for category, items in groups.items():
         out.append("## " + category)
-        for j, c in enumerate(items, 1):
+        for j, c in items:
             p = papers[c["id"]]
             authors = "、".join(_plain(a) for a in p.get("authors", [])[:3])
             if len(p.get("authors", [])) > 3:
@@ -559,12 +569,12 @@ def _digest(ranking, cards, papers):
     return out
 
 
-def _paper_notes(current, cards, mode):
+def _paper_notes(ranking, papers, cards, mode):
     out = ["## 逐篇证据"]
-    ordered = sorted(current, key=lambda p: (not cards[p["id"]]["ai"], -p["priority"], p["id"]))
-    for p in ordered[: max(6, sum(cards[p["id"]]["ai"] for p in current))]:
+    for row in ranking[: max(6, sum(r["ai"] for r in ranking))]:
+        p = papers[row["id"]]
         c = cards[p["id"]]
-        out.append("### " + _md(c["headline"]))
+        out.append(f"### {row['rank']}. " + _md(c["headline"]))
         out.append(f"{_link(c)} · {p['day']} · {LOCATION[c['depth']]}")
         if c["ai"]:
             out.extend(
@@ -695,7 +705,7 @@ def analyze(plan: dict, papers: list[dict], ask, progress, cache_dir: Path) -> d
         missing_baseline = mode == "trend" and plan.get("baseline_start") and not baseline
         report.extend(s.compose(cards, by_id) if reviewed and not missing_baseline else [])
         report.extend(_overview(plan, current, baseline, topics, by_id, cards))
-        report.extend(_paper_notes(current, cards, mode))
+        report.extend(_paper_notes(ranking, by_id, cards, mode))
     if s.warnings:
         report.insert(1, " ".join(s.warnings))
     progress("研究编辑 · 已整理原文链接、阅读范围和评审记录")

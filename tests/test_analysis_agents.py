@@ -3,6 +3,8 @@
 import pytest
 
 from paper_triage import analysis_agents as aa
+from paper_triage.dispatcher import plan_request
+from paper_triage.knowledge import _pages
 
 
 def sample(count=1):
@@ -107,6 +109,73 @@ def test_digest_ranking_cache_and_boundary(tmp_path):
         pytest.fail("reviews should have been cached")
 
     assert aa.analyze(plan, papers[::-1], no_call, print, tmp_path)["ranking"] == result["ranking"]
+
+
+@pytest.mark.parametrize("mode", ["digest", "trend"])
+def test_visible_numbers_resolve_to_the_same_paper(tmp_path, mode):
+    import re
+
+    papers = sample(10)
+    for i, p in enumerate(papers):
+        p["title"] = ("Agent " if i % 2 else "Robotics ") + str(i)
+    result = aa.analyze({"mode": mode}, papers, None, print, tmp_path)
+    body = result["markdown"].split("## 逐篇证据")[-1]
+    matches = re.findall(
+        r"### (\d+)\. [^\n]+\n+(?:信号源[^\n]+\n+链接　)?\[.*?\]\(https://arxiv.org/abs/([\d.]+)\)", body
+    )
+    assert sorted(int(i) for i, _ in matches) == list(range(1, 11 if mode == "digest" else 7))
+    for i, pid in matches:
+        plan = plan_request({"question": f"第{i}篇讲了什么"}, {"result": result}, None, print)
+        assert plan["ids"] == [pid]
+
+
+def test_long_legacy_excerpt_stays_searchable_but_model_input_is_bounded(tmp_path):
+    paper = aa._normalise(sample())[0]
+    key = aa.digest(paper["url"] + "NoneNone")
+    path = tmp_path / "pages" / (key + ".json")
+    content = "a" * 3000 + " legacy text"
+    aa.write_json(path, ["excerpt", {"第3页": content}])
+    assert _pages({key: path}, paper) == [(3, content)]
+    assert aa._pdf(paper, tmp_path) == ("excerpt", {"第3页": content[:2100]})
+
+
+def test_version_first_and_ambiguous_model_results(tmp_path):
+    first = sample()[0]
+    second = dict(first, version=first["id"] + "v2", updated="2026-01-01")
+    first.update(version=first["id"] + "v1", updated="2026-02-01")
+    assert aa._normalise([second, first])[0]["url"].endswith("v2")
+    assert aa._index({"items": [first, second, sample(2)[1]]}) == {"2609.00001": sample(2)[1]}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ["full", {"摘要": "forged text"}],
+        ["full", {"第1页": ""}],
+        ["excerpt", {"第2页": 42}],
+        ["unknown", {"第1页": "text"}],
+        ["full", {"第2页": "missing first page"}],
+        ["excerpt", {"第56页": "out of bounds"}],
+    ],
+)
+def test_corrupt_cached_evidence_never_replaces_abstract(tmp_path, monkeypatch, bad):
+    paper = aa._normalise(sample())[0]
+    key = aa.digest(paper["url"] + "NoneNone")
+    path = tmp_path / "pages" / (key + ".json")
+    aa.write_json(path, bad)
+    assert _pages({key: path}, paper) == []
+
+    def unavailable(*args):
+        raise OSError("offline")
+
+    monkeypatch.setattr(aa.urllib.request, "build_opener", unavailable)
+    monkeypatch.setattr(aa, "_pdf_last", 0)
+    result = aa.analyze({"mode": "paper", "depth": "full"}, [paper], ask, print, tmp_path)
+    assert result["cards"][0]["location"] == "摘要"
+    assert result["cards"][0]["depth"] == "abstract"
+    assert result["coverage"]["current"]["pdfRead"] == 0
+    assert "forged text" not in result["markdown"]
+    assert "正文未能读取" in result["markdown"]
 
 
 def test_offline_dedup_and_links(tmp_path):
